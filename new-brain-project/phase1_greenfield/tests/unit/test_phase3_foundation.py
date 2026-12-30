@@ -1,5 +1,6 @@
 import unittest
 from dataclasses import replace
+from datetime import datetime
 
 from baby_brain.contracts import FreshnessStatus, Observation, SourceProvenance, utc_now
 from baby_brain.phase2_foundation import (
@@ -13,10 +14,14 @@ from baby_brain.phase2_foundation import (
 )
 from baby_brain.phase3_foundation import (
     EvidenceLink,
+    EvidenceSource,
+    EvidenceStatus,
+    ExperimentDesign,
     ExperimentPlanDraft,
     Phase3ContractError,
     Phase3Result,
     Phase3Status,
+    assess_evidence,
     check_experiment_safety,
     prepare_experiment_plan,
 )
@@ -57,6 +62,14 @@ class Phase3FoundationTests(unittest.TestCase):
         self.assertEqual(self.result.status, Phase2Status.PROPOSALS_READY)
         self.assertIsNotNone(self.result.proposal_batch)
         self.proposal = self.result.proposal_batch.questions[0]
+        self.design = ExperimentDesign(
+            question=self.proposal.content,
+            hypothesis="The measured outcome meets the stated condition",
+            expected_outcome="Compare the measured outcome with the condition",
+            scope="The supplied test inputs only",
+            method="Compare the measurements",
+            stop_condition="Stop if an input or measurement is missing",
+        )
 
     def prepare(self, request=None, snapshot=None, result=None, proposal_id=None):
         return prepare_experiment_plan(
@@ -64,6 +77,7 @@ class Phase3FoundationTests(unittest.TestCase):
             self.snapshot if snapshot is None else snapshot,
             self.result if result is None else result,
             self.proposal.proposal_id if proposal_id is None else proposal_id,
+            design=self.design,
         )
 
     def test_valid_proposal_yields_only_a_traced_not_run_draft(self) -> None:
@@ -81,6 +95,7 @@ class Phase3FoundationTests(unittest.TestCase):
         self.assertEqual(result.plan.evidence.correlation_id, "cycle-1")
         self.assertEqual(result.plan.evidence.observation_ids, ("observation-1",))
         self.assertEqual(result.plan.evidence.source_revision, "revision-1")
+        self.assertEqual(result.plan.design, self.design)
 
     def test_execution_is_always_blocked_and_unknown_plan_is_blocked(self) -> None:
         plan = self.prepare().plan
@@ -195,9 +210,12 @@ class Phase3FoundationTests(unittest.TestCase):
             revision_proof=SnapshotRevisionProof(1, 1, 1, 1, "test"),
         )
         result = Phase2Coordinator().run_cycle(request, snapshot)
-        proposal_id = result.proposal_batch.questions[0].proposal_id
+        proposal = result.proposal_batch.questions[0]
 
-        decision = prepare_experiment_plan(request, snapshot, result, proposal_id)
+        decision = prepare_experiment_plan(
+            request, snapshot, result, proposal.proposal_id,
+            design=replace(self.design, question=proposal.content),
+        )
 
         self.assertEqual(decision.status, Phase3Status.NOT_RUN)
         self.assertEqual(decision.plan.evidence.observation_ids, ("old-1",))
@@ -225,14 +243,70 @@ class Phase3FoundationTests(unittest.TestCase):
             EvidenceLink("cycle", "proposal", "snapshot", "revision", ())
         evidence = EvidenceLink("cycle", "proposal", "snapshot", "revision", ("obs",))
         with self.assertRaises(Phase3ContractError):
-            ExperimentPlanDraft(ProposalKind.HYPOTHESIS, "claim", evidence)
+            ExperimentPlanDraft(ProposalKind.HYPOTHESIS, "claim", evidence, self.design)
         with self.assertRaises(Phase3ContractError):
             Phase3Result(Phase3Status.NOT_RUN, "reason", utc_now(), "cycle")
-        plan = ExperimentPlanDraft(ProposalKind.QUESTION, "question", evidence)
+        plan = ExperimentPlanDraft(
+            ProposalKind.QUESTION, self.design.question, evidence, self.design
+        )
         with self.assertRaises(Phase3ContractError):
             Phase3Result(Phase3Status.BLOCKED, "reason", utc_now(), "cycle", plan)
         with self.assertRaises(Phase3ContractError):
             Phase3Result(Phase3Status.NOT_RUN, "reason", utc_now(), "other", plan)
+
+    def test_missing_or_mismatched_design_is_blocked(self) -> None:
+        missing = prepare_experiment_plan(
+            self.request, self.snapshot, self.result, self.proposal.proposal_id
+        )
+        self.assertEqual(missing.status, Phase3Status.BLOCKED)
+        self.assertEqual(missing.reason_code, "PHASE3_DESIGN_UNKNOWN")
+        mismatch = prepare_experiment_plan(
+            self.request, self.snapshot, self.result, self.proposal.proposal_id,
+            design=replace(self.design, question="A different question"),
+        )
+        self.assertEqual(mismatch.status, Phase3Status.BLOCKED)
+        self.assertEqual(mismatch.reason_code, "PHASE3_QUESTION_MISMATCH")
+
+    def test_design_requires_each_explicit_field(self) -> None:
+        for name in (
+            "question", "hypothesis", "expected_outcome",
+            "scope", "method", "stop_condition",
+        ):
+            with self.subTest(field=name), self.assertRaises(Phase3ContractError):
+                replace(self.design, **{name: " "})
+        with self.assertRaises(TypeError):
+            prepare_experiment_plan(
+                self.request, self.snapshot, self.result, self.proposal.proposal_id,
+                design=True,
+            )
+
+    def test_missing_evidence_metadata_is_unknown(self) -> None:
+        source = EvidenceSource("origin-1", "measurement", utc_now())
+        self.assertEqual(assess_evidence(()).status, EvidenceStatus.UNKNOWN)
+        for name in ("original_source", "acquisition_method", "acquired_at_utc"):
+            with self.subTest(field=name):
+                assessment = assess_evidence((replace(source, **{name: None}),))
+                self.assertEqual(assessment.status, EvidenceStatus.UNKNOWN)
+                self.assertEqual(assessment.reason_code, "PHASE3_EVIDENCE_METADATA_UNKNOWN")
+        with self.assertRaises(Phase3ContractError):
+            EvidenceSource("origin", "measurement", datetime(2026, 1, 1))
+        with self.assertRaises(Phase3ContractError):
+            EvidenceSource(" ", "measurement", utc_now())
+        with self.assertRaises(Phase3ContractError):
+            assess_evidence(("not a source",))
+
+    def test_duplicate_and_distinct_origins_are_not_verified(self) -> None:
+        now = utc_now()
+        source = EvidenceSource("origin-1", "measurement", now)
+        duplicate = EvidenceSource(" origin-1 ", "another measurement", now)
+        assessment = assess_evidence((source, duplicate))
+        self.assertEqual(assessment.status, EvidenceStatus.INCONCLUSIVE)
+        self.assertEqual(assessment.reason_code, "PHASE3_DUPLICATE_SOURCE")
+
+        other = EvidenceSource("origin-2", "measurement", now)
+        assessment = assess_evidence((source, other))
+        self.assertEqual(assessment.status, EvidenceStatus.INCONCLUSIVE)
+        self.assertEqual(assessment.reason_code, "PHASE3_EVIDENCE_TRUST_UNVERIFIED")
 
 
 if __name__ == "__main__":

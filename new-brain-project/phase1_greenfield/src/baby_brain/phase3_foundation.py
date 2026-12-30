@@ -25,6 +25,11 @@ class Phase3Status(str, Enum):
     BLOCKED = "BLOCKED"
 
 
+class EvidenceStatus(str, Enum):
+    UNKNOWN = "UNKNOWN"
+    INCONCLUSIVE = "INCONCLUSIVE"
+
+
 class Phase3ContractError(ValueError):
     """Raised when a Phase 3 contract is invalid."""
 
@@ -32,6 +37,75 @@ class Phase3ContractError(ValueError):
 def _require_text(value: str, name: str) -> None:
     if not isinstance(value, str) or not value.strip():
         raise Phase3ContractError("{} must be a non-empty string".format(name))
+
+
+@dataclass(frozen=True)
+class ExperimentDesign:
+    question: str
+    hypothesis: str
+    expected_outcome: str
+    scope: str
+    method: str
+    stop_condition: str
+
+    def __post_init__(self) -> None:
+        for name in (
+            "question", "hypothesis", "expected_outcome",
+            "scope", "method", "stop_condition",
+        ):
+            _require_text(getattr(self, name), name)
+
+
+@dataclass(frozen=True)
+class EvidenceSource:
+    original_source: Optional[str]
+    acquisition_method: Optional[str]
+    acquired_at_utc: Optional[datetime]
+
+    def __post_init__(self) -> None:
+        for name in ("original_source", "acquisition_method"):
+            value = getattr(self, name)
+            if value is not None:
+                _require_text(value, name)
+        if self.acquired_at_utc is not None and (
+            not isinstance(self.acquired_at_utc, datetime)
+            or self.acquired_at_utc.tzinfo is None
+            or self.acquired_at_utc.utcoffset() != timedelta(0)
+        ):
+            raise Phase3ContractError("acquired_at_utc must be timezone-aware UTC")
+
+
+@dataclass(frozen=True)
+class EvidenceAssessment:
+    status: EvidenceStatus
+    reason_code: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.status, EvidenceStatus):
+            raise Phase3ContractError("invalid evidence status")
+        _require_text(self.reason_code, "reason_code")
+
+
+def assess_evidence(sources: Tuple[EvidenceSource, ...]) -> EvidenceAssessment:
+    """Detect missing metadata and repeated claimed origins, not source trust."""
+    if not isinstance(sources, tuple) or any(
+        not isinstance(source, EvidenceSource) for source in sources
+    ):
+        raise Phase3ContractError("sources must be a tuple of EvidenceSource")
+    if not sources:
+        return EvidenceAssessment(EvidenceStatus.UNKNOWN, "PHASE3_EVIDENCE_METADATA_UNKNOWN")
+    origins = []
+    for source in sources:
+        if (
+            source.original_source is None
+            or source.acquisition_method is None
+            or source.acquired_at_utc is None
+        ):
+            return EvidenceAssessment(EvidenceStatus.UNKNOWN, "PHASE3_EVIDENCE_METADATA_UNKNOWN")
+        origins.append(source.original_source.strip())
+    if len(origins) != len(set(origins)):
+        return EvidenceAssessment(EvidenceStatus.INCONCLUSIVE, "PHASE3_DUPLICATE_SOURCE")
+    return EvidenceAssessment(EvidenceStatus.INCONCLUSIVE, "PHASE3_EVIDENCE_TRUST_UNVERIFIED")
 
 
 @dataclass(frozen=True)
@@ -58,6 +132,7 @@ class ExperimentPlanDraft:
     proposal_kind: ProposalKind
     proposal_content: str
     evidence: EvidenceLink
+    design: ExperimentDesign
     status: Phase3Status = field(default=Phase3Status.NOT_RUN, init=False)
 
     def __post_init__(self) -> None:
@@ -69,6 +144,13 @@ class ExperimentPlanDraft:
         _require_text(self.proposal_content, "proposal_content")
         if not isinstance(self.evidence, EvidenceLink):
             raise Phase3ContractError("draft requires an evidence link")
+        if not isinstance(self.design, ExperimentDesign):
+            raise Phase3ContractError("draft requires an experiment design")
+        if (
+            self.proposal_kind is ProposalKind.QUESTION
+            and self.design.question != self.proposal_content
+        ):
+            raise Phase3ContractError("design question must match the selected question")
 
 
 @dataclass(frozen=True)
@@ -114,6 +196,8 @@ def prepare_experiment_plan(
     snapshot: Optional[Phase2MemorySnapshot],
     result: Optional[Phase2CycleResult],
     proposal_id: Optional[str],
+    *,
+    design: Optional[ExperimentDesign] = None,
 ) -> Phase3Result:
     """Reference an existing Phase 2 proposal without claiming an experiment ran.
 
@@ -128,6 +212,8 @@ def prepare_experiment_plan(
         raise TypeError("result must be a Phase2CycleResult or None")
     if proposal_id is not None and not isinstance(proposal_id, str):
         raise TypeError("proposal_id must be a string or None")
+    if design is not None and not isinstance(design, ExperimentDesign):
+        raise TypeError("design must be an ExperimentDesign or None")
 
     correlation_id = request.correlation_id if request is not None else None
     if request is None:
@@ -186,6 +272,10 @@ def prepare_experiment_plan(
         return _blocked("PHASE3_SNAPSHOT_MISMATCH", correlation_id)
     if not set(proposal.evidence.supporting_observation_ids).issubset(expected_ids):
         return _blocked("PHASE3_OBSERVATION_MISMATCH", correlation_id)
+    if design is None:
+        return _blocked("PHASE3_DESIGN_UNKNOWN", correlation_id)
+    if proposal.kind is ProposalKind.QUESTION and design.question != proposal.content:
+        return _blocked("PHASE3_QUESTION_MISMATCH", correlation_id)
 
     plan = ExperimentPlanDraft(
         proposal_kind=proposal.kind,
@@ -197,6 +287,7 @@ def prepare_experiment_plan(
             source_revision=snapshot.source_revision,
             observation_ids=proposal.evidence.supporting_observation_ids,
         ),
+        design=design,
     )
     return Phase3Result(
         status=Phase3Status.NOT_RUN,
