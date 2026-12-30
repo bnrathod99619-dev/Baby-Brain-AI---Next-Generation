@@ -1,4 +1,5 @@
 import unittest
+from dataclasses import replace
 from typing import Optional
 from unittest.mock import Mock
 
@@ -15,6 +16,7 @@ from baby_brain.phase2_foundation import (
     Phase2CycleRequest,
     Phase2MemorySnapshot,
     Phase2Status,
+    SnapshotRevisionProof,
 )
 
 
@@ -72,6 +74,14 @@ class Phase2AdapterTests(unittest.TestCase):
             freshness=freshness,
             complete=complete,
             observations=(),
+            correlation_id="cycle-1",
+            revision_proof=SnapshotRevisionProof(
+                start_revision=1,
+                pinned_revision=1,
+                end_revision=1,
+                authoritative_count=0,
+                scope_label="test_observations",
+            ),
         )
 
     def test_completed_phase1_observation_becomes_correlated_request(self) -> None:
@@ -144,6 +154,27 @@ class Phase2AdapterTests(unittest.TestCase):
             result.reason_code, "PHASE2_MEMORY_SNAPSHOT_UNAVAILABLE"
         )
         self.assertIsNone(result.proposal_batch)
+
+    def test_adapter_blocks_snapshot_without_revision_proof_by_default(self) -> None:
+        result = Phase2Adapter().run_cycle(
+            self._cycle_result(observation=self._observation()),
+            replace(self._snapshot(), revision_proof=None),
+        )
+
+        self.assertEqual(result.status, Phase2Status.BLOCKED)
+        self.assertEqual(
+            result.reason_code, "PHASE2_SNAPSHOT_REVISION_PROOF_REQUIRED"
+        )
+        self.assertIsNone(result.proposal_batch)
+
+    def test_adapter_accepts_cycle_matched_snapshot_with_proof(self) -> None:
+        result = Phase2Adapter().run_cycle(
+            self._cycle_result(observation=self._observation()),
+            self._snapshot(),
+        )
+
+        self.assertEqual(result.status, Phase2Status.PROPOSALS_READY)
+        self.assertIsNotNone(result.proposal_batch)
 
     def test_unusable_snapshot_never_becomes_a_successful_phase2_result(self) -> None:
         adapter = Phase2Adapter()

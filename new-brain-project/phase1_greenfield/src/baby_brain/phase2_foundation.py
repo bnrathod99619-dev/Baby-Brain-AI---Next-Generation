@@ -586,7 +586,7 @@ class Phase2CycleResult:
 class Phase2ContextAssembler:
     """Build a bounded context from one caller-supplied snapshot."""
 
-    def __init__(self, *, require_revision_proof: bool = False) -> None:
+    def __init__(self, *, require_revision_proof: bool = True) -> None:
         if not isinstance(require_revision_proof, bool):
             raise Phase2ContractError("require_revision_proof must be a boolean")
         self._require_revision_proof = require_revision_proof

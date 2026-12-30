@@ -1,4 +1,5 @@
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
 from typing import Optional
 
@@ -27,6 +28,7 @@ from baby_brain.phase2_foundation import (
     ProposalKind,
     ProposalStatus,
     ReasoningStatus,
+    SnapshotRevisionProof,
     VerificationStatus,
 )
 
@@ -75,14 +77,23 @@ class Phase2FoundationTests(unittest.TestCase):
         complete=True,
         schema_version=1,
     ) -> Phase2MemorySnapshot:
+        observations = tuple(observations)
         return Phase2MemorySnapshot(
             snapshot_id="snapshot-1",
             source_revision="revision-1",
             captured_at_utc=utc_now(),
             freshness=freshness,
             complete=complete,
-            observations=tuple(observations),
+            observations=observations,
             schema_version=schema_version,
+            correlation_id="cycle-1",
+            revision_proof=SnapshotRevisionProof(
+                start_revision=1,
+                pinned_revision=1,
+                end_revision=1,
+                authoritative_count=len(observations),
+                scope_label="test_observations",
+            ),
         )
 
     def test_owner_approved_context_limits_are_the_defaults(self) -> None:
@@ -255,6 +266,49 @@ class Phase2FoundationTests(unittest.TestCase):
         )
         self.assertEqual(no_limits.status, Phase2Status.BLOCKED)
         self.assertEqual(no_limits.reason_code, "PHASE2_CONTEXT_LIMITS_REQUIRED")
+
+    def test_default_coordinator_blocks_missing_cycle_id_or_revision_proof(self) -> None:
+        snapshot = self._snapshot()
+        coordinator = Phase2Coordinator()
+
+        no_cycle = coordinator.run_cycle(
+            self._request(), replace(snapshot, correlation_id=None)
+        )
+        no_proof = coordinator.run_cycle(
+            self._request(), replace(snapshot, revision_proof=None)
+        )
+
+        self.assertEqual(no_cycle.status, Phase2Status.BLOCKED)
+        self.assertEqual(no_cycle.reason_code, "PHASE2_SNAPSHOT_CYCLE_ID_REQUIRED")
+        self.assertIsNone(no_cycle.proposal_batch)
+        self.assertEqual(no_proof.status, Phase2Status.BLOCKED)
+        self.assertEqual(
+            no_proof.reason_code, "PHASE2_SNAPSHOT_REVISION_PROOF_REQUIRED"
+        )
+        self.assertIsNone(no_proof.proposal_batch)
+
+    def test_default_coordinator_blocks_inconsistent_snapshot_evidence(self) -> None:
+        snapshot = self._snapshot()
+        proof = snapshot.revision_proof
+        if proof is None:
+            self.fail("Test snapshot must include a revision proof.")
+        cases = (
+            (replace(snapshot, correlation_id="other-cycle"),
+             "PHASE2_SNAPSHOT_CYCLE_MISMATCH"),
+            (replace(snapshot, revision_proof=replace(proof, end_revision=2)),
+             "PHASE2_SNAPSHOT_REVISION_MISMATCH"),
+            (replace(snapshot, revision_proof=replace(proof, authoritative_count=1)),
+             "PHASE2_SNAPSHOT_COUNT_MISMATCH"),
+            (replace(snapshot, source_revision="revision-2"),
+             "PHASE2_SNAPSHOT_REVISION_MISMATCH"),
+        )
+        coordinator = Phase2Coordinator()
+        for invalid_snapshot, reason in cases:
+            with self.subTest(reason=reason):
+                result = coordinator.run_cycle(self._request(), invalid_snapshot)
+                self.assertEqual(result.status, Phase2Status.BLOCKED)
+                self.assertEqual(result.reason_code, reason)
+                self.assertIsNone(result.proposal_batch)
 
     def test_snapshot_freshness_states_are_not_collapsed(self) -> None:
         cases = (
