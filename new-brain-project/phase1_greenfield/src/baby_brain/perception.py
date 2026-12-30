@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from dataclasses import dataclass
 from typing import Optional, Tuple
@@ -19,6 +20,30 @@ from .contracts import (
 )
 
 MAX_INPUT_CHARACTERS = 10_000
+
+_UNCERTAINTY_WORDS = re.compile(r"કેમ|શું|શા\s+માટે|અજાણ્યું|મને\s+ખબર\s+નથી")
+
+
+def _is_word_character(character: str) -> bool:
+    return (
+        character.isalnum()
+        or character == "_"
+        or unicodedata.category(character).startswith("M")
+        or character in "\u200c\u200d"
+    )
+
+
+def _has_uncertainty_signal(text: str) -> bool:
+    if "?" in text:
+        return True
+    for match in _UNCERTAINTY_WORDS.finditer(text):
+        start, end = match.span()
+        if (
+            (start == 0 or not _is_word_character(text[start - 1]))
+            and (end == len(text) or not _is_word_character(text[end]))
+        ):
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -109,7 +134,7 @@ class Perception:
             normalized_text=normalized,
             modality="TEXT",
             quality_status="ACCEPTED",
-            uncertainty=None,
+            uncertainty=envelope.text if _has_uncertainty_signal(normalized) else None,
             source=envelope.source,
             context_ref=envelope.context_ref or envelope.source.context_ref,
             created_at_utc=utc_now(),
