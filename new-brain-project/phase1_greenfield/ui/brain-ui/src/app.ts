@@ -124,6 +124,17 @@ export async function mountApp(
   );
   root.replaceChildren(shell);
 
+  // No approved mechanism currently verifies a live Core source.
+  const trustedSourceAvailable = false;
+  if (!trustedSourceAvailable) {
+    updateModeBanner(
+      modeBanner,
+      "DISCONNECTED",
+      "ચકાસાયેલ Core source ઉપલબ્ધ નથી; telemetry બંધ છે.",
+    );
+    return;
+  }
+
   try {
     const [capabilityResult, snapshotResult] = await Promise.all([
       reader.readCapabilities(),
