@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum
 from hashlib import sha256
+from math import isfinite
 from time import monotonic_ns
 from typing import Dict, List, Optional, Tuple
 from unicodedata import normalize
@@ -18,9 +19,13 @@ from unicodedata import normalize
 from .contracts import FreshnessStatus, Observation
 
 
-MAX_CONTEXT_OBSERVATIONS = 20
+MAX_NEW_OBSERVATIONS = 20
+MAX_EXISTING_MEMORY_OBSERVATIONS = 20
+MAX_CONTEXT_OBSERVATIONS = (
+    MAX_NEW_OBSERVATIONS + MAX_EXISTING_MEMORY_OBSERVATIONS
+)
 MAX_CONTEXT_CHARACTERS = 10_000
-MAX_CONTEXT_ASSEMBLY_TIME_MS = 500
+CONTEXT_ASSEMBLY_TARGET_MS = 500
 MAX_GAP_PROPOSALS = 5
 MAX_QUESTION_PROPOSALS = 5
 MAX_HYPOTHESIS_AND_REASONING_PROPOSALS = 5
@@ -97,15 +102,17 @@ def _observation_character_count(observation: Observation) -> int:
 
 @dataclass(frozen=True)
 class Phase2ContextLimits:
-    max_context_observations: int = MAX_CONTEXT_OBSERVATIONS
+    max_new_observations: int = MAX_NEW_OBSERVATIONS
+    max_existing_memory_observations: int = MAX_EXISTING_MEMORY_OBSERVATIONS
     max_context_characters: int = MAX_CONTEXT_CHARACTERS
-    max_context_assembly_time_ms: int = MAX_CONTEXT_ASSEMBLY_TIME_MS
+    context_assembly_target_ms: int = CONTEXT_ASSEMBLY_TARGET_MS
 
     def __post_init__(self) -> None:
         approved_maxima = {
-            "max_context_observations": MAX_CONTEXT_OBSERVATIONS,
+            "max_new_observations": MAX_NEW_OBSERVATIONS,
+            "max_existing_memory_observations": MAX_EXISTING_MEMORY_OBSERVATIONS,
             "max_context_characters": MAX_CONTEXT_CHARACTERS,
-            "max_context_assembly_time_ms": MAX_CONTEXT_ASSEMBLY_TIME_MS,
+            "context_assembly_target_ms": CONTEXT_ASSEMBLY_TARGET_MS,
         }
         for field_name, approved_maximum in approved_maxima.items():
             value = getattr(self, field_name)
@@ -119,6 +126,10 @@ class Phase2ContextLimits:
                         field_name, approved_maximum
                     )
                 )
+
+    @property
+    def max_total_observations(self) -> int:
+        return self.max_new_observations + self.max_existing_memory_observations
 
 
 DEFAULT_PHASE2_CONTEXT_LIMITS = Phase2ContextLimits()
@@ -184,6 +195,8 @@ class Phase2ContextBundle:
     captured_at_utc: datetime
     request_observation_ids: Tuple[str, ...]
     snapshot_observation_ids: Tuple[str, ...]
+    assembly_duration_ms: float
+    assembly_target_exceeded: bool
     schema_version: int = 1
 
     def __post_init__(self) -> None:
@@ -192,6 +205,17 @@ class Phase2ContextBundle:
         _require_nonempty(self.snapshot_id, "snapshot_id")
         _require_nonempty(self.source_revision, "source_revision")
         _require_utc(self.captured_at_utc, "captured_at_utc")
+        if (
+            not isinstance(self.assembly_duration_ms, (int, float))
+            or isinstance(self.assembly_duration_ms, bool)
+            or not isfinite(self.assembly_duration_ms)
+            or self.assembly_duration_ms < 0
+        ):
+            raise Phase2ContractError(
+                "assembly_duration_ms must be a non-negative number"
+            )
+        if not isinstance(self.assembly_target_exceeded, bool):
+            raise Phase2ContractError("assembly_target_exceeded must be a boolean")
         for field_name in ("request_observation_ids", "snapshot_observation_ids"):
             observation_ids = getattr(self, field_name)
             if not isinstance(observation_ids, tuple) or any(
@@ -377,8 +401,15 @@ class Phase2ProposalEngine:
             not isinstance(item, Observation) for item in observations
         ):
             raise Phase2ContractError("observations must be a tuple of Observation")
-        if len(observations) > limits.max_context_observations:
+        if len(observations) > limits.max_total_observations:
             raise Phase2BlockedError("PHASE2_CONTEXT_OBSERVATION_LIMIT")
+        if len(context.request_observation_ids) > limits.max_new_observations:
+            raise Phase2BlockedError("PHASE2_NEW_OBSERVATION_LIMIT")
+        if (
+            len(context.snapshot_observation_ids)
+            > limits.max_existing_memory_observations
+        ):
+            raise Phase2BlockedError("PHASE2_MEMORY_OBSERVATION_LIMIT")
         observation_ids = tuple(item.observation_id for item in observations)
         if len(observation_ids) != len(set(observation_ids)):
             raise Phase2BlockedError("PHASE2_DUPLICATE_OBSERVATION_ID")
@@ -541,33 +572,25 @@ class Phase2ContextAssembler:
         if not snapshot.complete:
             raise Phase2BlockedError("PHASE2_SNAPSHOT_INCOMPLETE")
 
-        observation_count = len(request.observations) + len(snapshot.observations)
-        if observation_count > limits.max_context_observations:
-            raise Phase2BlockedError("PHASE2_CONTEXT_OBSERVATION_LIMIT")
-
         started_at = monotonic_ns()
+        if len(request.observations) > limits.max_new_observations:
+            raise Phase2BlockedError("PHASE2_NEW_OBSERVATION_LIMIT")
+        if len(snapshot.observations) > limits.max_existing_memory_observations:
+            raise Phase2BlockedError("PHASE2_MEMORY_OBSERVATION_LIMIT")
+
         request_ids = {item.observation_id for item in request.observations}
         snapshot_ids = {item.observation_id for item in snapshot.observations}
         if request_ids.intersection(snapshot_ids):
             raise Phase2BlockedError("PHASE2_DUPLICATE_OBSERVATION_ID")
 
-        if (
-            monotonic_ns() - started_at
-            > limits.max_context_assembly_time_ms * 1_000_000
-        ):
-            raise Phase2BlockedError("PHASE2_CONTEXT_TIME_LIMIT")
         character_count = 0
         for group in (request.observations, snapshot.observations):
             for observation in group:
                 character_count += _observation_character_count(observation)
                 if character_count > limits.max_context_characters:
                     raise Phase2BlockedError("PHASE2_CONTEXT_CHARACTER_LIMIT")
-                if (
-                    monotonic_ns() - started_at
-                    > limits.max_context_assembly_time_ms * 1_000_000
-                ):
-                    raise Phase2BlockedError("PHASE2_CONTEXT_TIME_LIMIT")
 
+        assembly_duration_ns = monotonic_ns() - started_at
         context = Phase2ContextBundle(
             correlation_id=request.correlation_id,
             snapshot_id=snapshot.snapshot_id,
@@ -579,12 +602,12 @@ class Phase2ContextAssembler:
             snapshot_observation_ids=tuple(
                 item.observation_id for item in snapshot.observations
             ),
+            assembly_duration_ms=assembly_duration_ns / 1_000_000,
+            assembly_target_exceeded=(
+                assembly_duration_ns
+                > limits.context_assembly_target_ms * 1_000_000
+            ),
         )
-        if (
-            monotonic_ns() - started_at
-            > limits.max_context_assembly_time_ms * 1_000_000
-        ):
-            raise Phase2BlockedError("PHASE2_CONTEXT_TIME_LIMIT")
         return context
 
 

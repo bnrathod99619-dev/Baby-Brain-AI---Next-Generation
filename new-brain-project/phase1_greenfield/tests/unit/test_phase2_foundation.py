@@ -9,8 +9,10 @@ from baby_brain.contracts import (
     utc_now,
 )
 from baby_brain.phase2_foundation import (
-    MAX_CONTEXT_ASSEMBLY_TIME_MS,
+    CONTEXT_ASSEMBLY_TARGET_MS,
     MAX_CONTEXT_CHARACTERS,
+    MAX_EXISTING_MEMORY_OBSERVATIONS,
+    MAX_NEW_OBSERVATIONS,
     MAX_CONTEXT_OBSERVATIONS,
     Phase2ContextBundle,
     Phase2ContextLimits,
@@ -86,21 +88,27 @@ class Phase2FoundationTests(unittest.TestCase):
     def test_owner_approved_context_limits_are_the_defaults(self) -> None:
         limits = Phase2ContextLimits()
 
-        self.assertEqual(limits.max_context_observations, 20)
+        self.assertEqual(limits.max_new_observations, 20)
+        self.assertEqual(limits.max_existing_memory_observations, 20)
+        self.assertEqual(limits.max_total_observations, 40)
         self.assertEqual(limits.max_context_characters, 10_000)
-        self.assertEqual(limits.max_context_assembly_time_ms, 500)
-        self.assertEqual(MAX_CONTEXT_OBSERVATIONS, 20)
+        self.assertEqual(limits.context_assembly_target_ms, 500)
+        self.assertEqual(MAX_NEW_OBSERVATIONS, 20)
+        self.assertEqual(MAX_EXISTING_MEMORY_OBSERVATIONS, 20)
+        self.assertEqual(MAX_CONTEXT_OBSERVATIONS, 40)
         self.assertEqual(MAX_CONTEXT_CHARACTERS, 10_000)
-        self.assertEqual(MAX_CONTEXT_ASSEMBLY_TIME_MS, 500)
+        self.assertEqual(CONTEXT_ASSEMBLY_TARGET_MS, 500)
 
     def test_context_limits_reject_invalid_or_more_permissive_values(self) -> None:
         invalid_limits = (
-            {"max_context_observations": 0},
+            {"max_new_observations": 0},
+            {"max_existing_memory_observations": -1},
             {"max_context_characters": -1},
-            {"max_context_assembly_time_ms": True},
-            {"max_context_observations": 21},
+            {"context_assembly_target_ms": True},
+            {"max_new_observations": 21},
+            {"max_existing_memory_observations": 21},
             {"max_context_characters": 10_001},
-            {"max_context_assembly_time_ms": 501},
+            {"context_assembly_target_ms": 501},
         )
         for overrides in invalid_limits:
             with self.subTest(overrides=overrides):
@@ -110,11 +118,11 @@ class Phase2FoundationTests(unittest.TestCase):
     def test_exact_observation_limit_is_accepted(self) -> None:
         request = self._request(
             self._observation("request-{}".format(index))
-            for index in range(10)
+            for index in range(MAX_NEW_OBSERVATIONS)
         )
         snapshot = self._snapshot(
             self._observation("snapshot-{}".format(index))
-            for index in range(10)
+            for index in range(MAX_EXISTING_MEMORY_OBSERVATIONS)
         )
 
         result = Phase2Coordinator().run_cycle(request, snapshot)
@@ -126,21 +134,30 @@ class Phase2FoundationTests(unittest.TestCase):
             MAX_CONTEXT_OBSERVATIONS,
         )
 
-    def test_observation_limit_excess_blocks_before_reasoning(self) -> None:
-        request = self._request(
+    def test_each_observation_group_is_limited_independently(self) -> None:
+        oversized_request = self._request(
             self._observation("request-{}".format(index))
-            for index in range(10)
+            for index in range(MAX_NEW_OBSERVATIONS + 1)
         )
-        snapshot = self._snapshot(
+        oversized_snapshot = self._snapshot(
             self._observation("snapshot-{}".format(index))
-            for index in range(11)
+            for index in range(MAX_EXISTING_MEMORY_OBSERVATIONS + 1)
         )
+        coordinator = Phase2Coordinator()
 
-        result = Phase2Coordinator().run_cycle(request, snapshot)
+        request_result = coordinator.run_cycle(oversized_request, self._snapshot())
+        snapshot_result = coordinator.run_cycle(self._request(), oversized_snapshot)
 
-        self.assertEqual(result.status, Phase2Status.BLOCKED)
-        self.assertEqual(result.reason_code, "PHASE2_CONTEXT_OBSERVATION_LIMIT")
-        self.assertIsNone(result.context)
+        self.assertEqual(request_result.status, Phase2Status.BLOCKED)
+        self.assertEqual(
+            request_result.reason_code, "PHASE2_NEW_OBSERVATION_LIMIT"
+        )
+        self.assertIsNone(request_result.context)
+        self.assertEqual(snapshot_result.status, Phase2Status.BLOCKED)
+        self.assertEqual(
+            snapshot_result.reason_code, "PHASE2_MEMORY_OBSERVATION_LIMIT"
+        )
+        self.assertIsNone(snapshot_result.context)
 
     def test_exact_character_limit_is_accepted(self) -> None:
         request = self._request(
@@ -192,34 +209,38 @@ class Phase2FoundationTests(unittest.TestCase):
         self.assertEqual(result.reason_code, "PHASE2_CONTEXT_CHARACTER_LIMIT")
         self.assertIsNone(result.context)
 
-    def test_assembly_time_limit_includes_exact_boundary(self) -> None:
+    def test_assembly_target_boundary_is_reported_without_blocking(self) -> None:
         request = self._request((self._observation("text-1"),))
         snapshot = self._snapshot()
-        boundary_ns = MAX_CONTEXT_ASSEMBLY_TIME_MS * 1_000_000
+        boundary_ns = CONTEXT_ASSEMBLY_TARGET_MS * 1_000_000
 
         with patch(
             "baby_brain.phase2_foundation.monotonic_ns",
-            side_effect=[0, boundary_ns, boundary_ns, boundary_ns],
+            side_effect=[0, boundary_ns],
         ):
             result = Phase2Coordinator().run_cycle(request, snapshot)
 
         self.assertEqual(result.reason_code, "PHASE2_NAMED_RULES_UNAVAILABLE")
         self.assertIsNotNone(result.context)
+        self.assertEqual(result.context.assembly_duration_ms, 500)
+        self.assertFalse(result.context.assembly_target_exceeded)
 
-    def test_assembly_time_limit_excess_is_blocked(self) -> None:
+    def test_assembly_target_overrun_is_reported_but_does_not_block(self) -> None:
         request = self._request((self._observation("text-1"),))
         snapshot = self._snapshot()
-        over_limit_ns = MAX_CONTEXT_ASSEMBLY_TIME_MS * 1_000_000 + 1
+        over_target_ns = CONTEXT_ASSEMBLY_TARGET_MS * 1_000_000 + 1
 
         with patch(
             "baby_brain.phase2_foundation.monotonic_ns",
-            side_effect=[0, over_limit_ns],
+            side_effect=[0, over_target_ns],
         ):
             result = Phase2Coordinator().run_cycle(request, snapshot)
 
-        self.assertEqual(result.status, Phase2Status.BLOCKED)
-        self.assertEqual(result.reason_code, "PHASE2_CONTEXT_TIME_LIMIT")
-        self.assertIsNone(result.context)
+        self.assertEqual(result.status, Phase2Status.PROPOSALS_READY)
+        self.assertEqual(result.reason_code, "PHASE2_NAMED_RULES_UNAVAILABLE")
+        self.assertIsNotNone(result.context)
+        self.assertGreater(result.context.assembly_duration_ms, 500)
+        self.assertTrue(result.context.assembly_target_exceeded)
 
     def test_missing_snapshot_and_explicitly_missing_limits_fail_closed(self) -> None:
         request = self._request()
