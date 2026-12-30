@@ -158,6 +158,31 @@ class Phase2CycleRequest:
 
 
 @dataclass(frozen=True)
+class SnapshotRevisionProof:
+    start_revision: int
+    pinned_revision: int
+    end_revision: int
+    authoritative_count: int
+    scope_label: str
+
+    def __post_init__(self) -> None:
+        for field_name in (
+            "start_revision", "pinned_revision", "end_revision",
+            "authoritative_count",
+        ):
+            value = getattr(self, field_name)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                raise Phase2ContractError(
+                    "{} must be a non-negative integer".format(field_name)
+                )
+        _require_nonempty(self.scope_label, "scope_label")
+
+    @property
+    def is_consistent(self) -> bool:
+        return self.start_revision == self.pinned_revision == self.end_revision
+
+
+@dataclass(frozen=True)
 class Phase2MemorySnapshot:
     snapshot_id: str
     source_revision: str
@@ -166,6 +191,8 @@ class Phase2MemorySnapshot:
     complete: bool
     observations: Tuple[Observation, ...]
     schema_version: int = 1
+    correlation_id: Optional[str] = None
+    revision_proof: Optional[SnapshotRevisionProof] = None
 
     def __post_init__(self) -> None:
         _require_schema_version(self.schema_version, "snapshot schema_version")
@@ -185,6 +212,12 @@ class Phase2MemorySnapshot:
         observation_ids = [item.observation_id for item in self.observations]
         if len(observation_ids) != len(set(observation_ids)):
             raise Phase2ContractError("snapshot observation IDs must be unique")
+        if self.correlation_id is not None:
+            _require_nonempty(self.correlation_id, "snapshot correlation_id")
+        if self.revision_proof is not None and not isinstance(
+            self.revision_proof, SnapshotRevisionProof
+        ):
+            raise Phase2ContractError("snapshot revision_proof is invalid")
 
 
 @dataclass(frozen=True)
@@ -198,6 +231,7 @@ class Phase2ContextBundle:
     assembly_duration_ms: float
     assembly_target_exceeded: bool
     schema_version: int = 1
+    snapshot_revision_proof: Optional[SnapshotRevisionProof] = None
 
     def __post_init__(self) -> None:
         _require_schema_version(self.schema_version, "context schema_version")
@@ -216,6 +250,10 @@ class Phase2ContextBundle:
             )
         if not isinstance(self.assembly_target_exceeded, bool):
             raise Phase2ContractError("assembly_target_exceeded must be a boolean")
+        if self.snapshot_revision_proof is not None and not isinstance(
+            self.snapshot_revision_proof, SnapshotRevisionProof
+        ):
+            raise Phase2ContractError("snapshot_revision_proof is invalid")
         for field_name in ("request_observation_ids", "snapshot_observation_ids"):
             observation_ids = getattr(self, field_name)
             if not isinstance(observation_ids, tuple) or any(
@@ -548,6 +586,11 @@ class Phase2CycleResult:
 class Phase2ContextAssembler:
     """Build a bounded context from one caller-supplied snapshot."""
 
+    def __init__(self, *, require_revision_proof: bool = False) -> None:
+        if not isinstance(require_revision_proof, bool):
+            raise Phase2ContractError("require_revision_proof must be a boolean")
+        self._require_revision_proof = require_revision_proof
+
     def assemble(
         self,
         request: Phase2CycleRequest,
@@ -571,6 +614,22 @@ class Phase2ContextAssembler:
             raise Phase2BlockedError(reason_code)
         if not snapshot.complete:
             raise Phase2BlockedError("PHASE2_SNAPSHOT_INCOMPLETE")
+        if snapshot.correlation_id is None:
+            if self._require_revision_proof:
+                raise Phase2BlockedError("PHASE2_SNAPSHOT_CYCLE_ID_REQUIRED")
+        elif snapshot.correlation_id != request.correlation_id:
+            raise Phase2BlockedError("PHASE2_SNAPSHOT_CYCLE_MISMATCH")
+        proof = snapshot.revision_proof
+        if proof is None:
+            if self._require_revision_proof:
+                raise Phase2BlockedError("PHASE2_SNAPSHOT_REVISION_PROOF_REQUIRED")
+        else:
+            if not proof.is_consistent:
+                raise Phase2BlockedError("PHASE2_SNAPSHOT_REVISION_MISMATCH")
+            if proof.authoritative_count != len(snapshot.observations):
+                raise Phase2BlockedError("PHASE2_SNAPSHOT_COUNT_MISMATCH")
+            if snapshot.source_revision != "revision-{}".format(proof.pinned_revision):
+                raise Phase2BlockedError("PHASE2_SNAPSHOT_REVISION_MISMATCH")
 
         started_at = monotonic_ns()
         if len(request.observations) > limits.max_new_observations:
@@ -607,6 +666,7 @@ class Phase2ContextAssembler:
                 assembly_duration_ns
                 > limits.context_assembly_target_ms * 1_000_000
             ),
+            snapshot_revision_proof=proof,
         )
         return context
 
