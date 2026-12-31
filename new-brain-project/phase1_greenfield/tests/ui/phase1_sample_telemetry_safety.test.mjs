@@ -9,7 +9,7 @@ registerHooks({
     if (
       context.parentURL?.includes("/brain-ui/src/") &&
       specifier.startsWith(".") &&
-      !/\.[cm]?[jt]sx?$/.test(specifier)
+      !/\.(?:json|[cm]?[jt]sx?)$/.test(specifier)
     ) {
       return nextResolve(`${specifier}.ts`, context);
     }
@@ -17,7 +17,9 @@ registerHooks({
   },
 });
 
-const { mountApp } = await import("../../ui/brain-ui/src/app.ts");
+const { loadSampleOutput, mountApp } = await import(
+  "../../ui/brain-ui/src/app.ts"
+);
 const { DisconnectedTelemetryReader } = await import(
   "../../ui/brain-ui/src/telemetry/telemetryReader.ts"
 );
@@ -213,6 +215,20 @@ test("the normal UI starts disconnected and displays no active sample", async (t
   assert.equal(findByClass(root, "mode-banner").dataset.mode, "DISCONNECTED");
   assert.match(perceptionLabel(root), /Unavailable/);
   assert.doesNotMatch(perceptionLabel(root), /Active/);
+});
+
+test("the app safely reads and renders the static perception sample", async (t) => {
+  const { root, restore } = installTestDom(t);
+  t.after(restore);
+  await mountApp(root);
+
+  const samplePanel = findByClass(root, "panel sample-panel");
+  const observations = findByClass(root, "sample-observation-list");
+  assert.match(samplePanel.textContent, /Verified Sample Data \(Read-Only, Not Live\)/);
+  assert.match(samplePanel.textContent, /Uncertainty is a rule-based signal, not truth/);
+  assert.equal(observations.children.length, 3);
+  assert.equal(loadSampleOutput({}), undefined);
+  assert.equal(findByClass(root, "mode-banner").dataset.mode, "DISCONNECTED");
 });
 
 test("sample snapshot must not be presented as real live Core telemetry", async (t) => {

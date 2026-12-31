@@ -29,6 +29,28 @@ import {
   isTelemetryEvent,
   isTelemetrySnapshot,
 } from "./telemetry/contracts";
+import sampleOutputJson from "./sample_output.json" with { type: "json" };
+
+type SampleObservation = Readonly<{
+  sample_id: string;
+  original_text: string;
+  normalized_text: string;
+  modality: string;
+  quality_status: string;
+  uncertainty_detected: boolean;
+  uncertainty: string | null;
+  truth_status: "NOT_VERIFIED";
+}>;
+
+type SampleOutput = Readonly<{
+  schema_version: 1;
+  label: "Verified Sample Data (Read-Only, Not Live)";
+  source: "perception.py";
+  read_only: true;
+  live: false;
+  uncertainty_is_truth: false;
+  observations: readonly SampleObservation[];
+}>;
 
 export async function mountApp(
   root: HTMLElement,
@@ -84,6 +106,12 @@ export async function mountApp(
   const timeline = element("div");
   timelinePanel.append(timelineHeading, timeline);
 
+  const samplePanel = element("section", "panel sample-panel");
+  const sampleHeading = element("h2");
+  sampleHeading.textContent = "Verified Sample Data (Read-Only, Not Live)";
+  const sampleData = element("div", "sample-data");
+  samplePanel.append(sampleHeading, sampleData);
+
   let moduleStatuses: readonly ModuleStatus[] = disconnectedStatuses();
   let selectedModuleId: string | undefined;
   const updateSelection = (): void => {
@@ -114,6 +142,7 @@ export async function mountApp(
   renderModuleStatusPanel(statusList, moduleStatuses, sceneSelection);
   renderStatusTable(statusTable, moduleStatuses);
   renderActivityTimeline(timeline, events);
+  renderSampleOutput(sampleData, loadSampleOutput());
 
   shell.append(
     header,
@@ -121,6 +150,7 @@ export async function mountApp(
     statusView,
     connectionPanel,
     timelinePanel,
+    samplePanel,
   );
   root.replaceChildren(shell);
 
@@ -212,6 +242,79 @@ export async function mountApp(
     );
     console.error("Telemetry initialization failed.", error);
   }
+}
+
+export function loadSampleOutput(candidate: unknown = sampleOutputJson):
+  SampleOutput | undefined {
+  if (!isRecord(candidate)) {
+    return undefined;
+  }
+  if (
+    candidate.schema_version !== 1 ||
+    candidate.label !== "Verified Sample Data (Read-Only, Not Live)" ||
+    candidate.source !== "perception.py" ||
+    candidate.read_only !== true ||
+    candidate.live !== false ||
+    candidate.uncertainty_is_truth !== false ||
+    !Array.isArray(candidate.observations) ||
+    candidate.observations.length < 1 ||
+    candidate.observations.length > 3 ||
+    !candidate.observations.every(isSampleObservation)
+  ) {
+    return undefined;
+  }
+  return candidate as SampleOutput;
+}
+
+function isSampleObservation(candidate: unknown): candidate is SampleObservation {
+  return (
+    isRecord(candidate) &&
+    typeof candidate.sample_id === "string" &&
+    typeof candidate.original_text === "string" &&
+    typeof candidate.normalized_text === "string" &&
+    typeof candidate.modality === "string" &&
+    typeof candidate.quality_status === "string" &&
+    typeof candidate.uncertainty_detected === "boolean" &&
+    (candidate.uncertainty === null ||
+      typeof candidate.uncertainty === "string") &&
+    candidate.truth_status === "NOT_VERIFIED"
+  );
+}
+
+function isRecord(candidate: unknown): candidate is Record<string, unknown> {
+  return typeof candidate === "object" && candidate !== null;
+}
+
+function renderSampleOutput(
+  container: HTMLElement,
+  sample: SampleOutput | undefined,
+): void {
+  if (!sample) {
+    const unavailable = element("p", "sample-unavailable");
+    unavailable.textContent =
+      "Static sample unavailable; no live telemetry or inferred truth is shown.";
+    container.replaceChildren(unavailable);
+    return;
+  }
+
+  const list = element("ul", "sample-observation-list");
+  for (const observation of sample.observations) {
+    const item = element("li", "sample-observation");
+    const text = element("p");
+    text.textContent = observation.original_text;
+    const status = element("small");
+    status.textContent = `${
+      observation.uncertainty_detected
+        ? "Rule-based uncertainty signal detected"
+        : "No rule-based uncertainty signal detected"
+    }. Truth status: NOT VERIFIED.`;
+    item.append(text, status);
+    list.append(item);
+  }
+  const note = element("p", "sample-data-note");
+  note.textContent =
+    "Static perception samples only. Uncertainty is a rule-based signal, not truth.";
+  container.replaceChildren(list, note);
 }
 
 async function subscribeToActualEvents(

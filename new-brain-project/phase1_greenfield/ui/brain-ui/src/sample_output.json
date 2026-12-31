@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "label": "Verified Sample Data (Read-Only, Not Live)",
+  "source": "perception.py",
+  "read_only": true,
+  "live": false,
+  "uncertainty_is_truth": false,
+  "observations": [
+    {
+      "sample_id": "sample-observation-1",
+      "original_text": "This is a routine sample observation.",
+      "normalized_text": "This is a routine sample observation.",
+      "modality": "TEXT",
+      "quality_status": "ACCEPTED",
+      "uncertainty_detected": false,
+      "uncertainty": null,
+      "truth_status": "NOT_VERIFIED"
+    },
+    {
+      "sample_id": "sample-observation-2",
+      "original_text": "Is this sample observation uncertain?",
+      "normalized_text": "Is this sample observation uncertain?",
+      "modality": "TEXT",
+      "quality_status": "ACCEPTED",
+      "uncertainty_detected": true,
+      "uncertainty": "Is this sample observation uncertain?",
+      "truth_status": "NOT_VERIFIED"
+    },
+    {
+      "sample_id": "sample-observation-3",
+      "original_text": "આ નમૂનાની નોંધ કેમ અજાણી છે?",
+      "normalized_text": "આ નમૂનાની નોંધ કેમ અજાણી છે?",
+      "modality": "TEXT",
+      "quality_status": "ACCEPTED",
+      "uncertainty_detected": true,
+      "uncertainty": "આ નમૂનાની નોંધ કેમ અજાણી છે?",
+      "truth_status": "NOT_VERIFIED"
+    }
+  ]
+}
